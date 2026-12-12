@@ -1,10 +1,10 @@
-//! Kitty graphics inside tmux.
+//! Kitty graphics inside tmux, including nested tmux (local tmux -> ssh -> tmux).
 //!
 //! tmux does not implement the kitty graphics protocol: it swallows the
 //! capability query and the image commands that vaxis writes. Here images are
-//! sent through tmux passthrough (`allow-passthrough on`) with a virtual
-//! placement, and the screen gets kitty Unicode placeholder cells instead,
-//! which tmux stores and redraws as ordinary text.
+//! sent through tmux passthrough (`allow-passthrough on` in every layer),
+//! wrapped once per tmux layer, with a virtual placement; the screen gets kitty
+//! Unicode placeholder cells instead, which tmux stores and redraws as text.
 //! https://sw.kovidgoyal.net/kitty/graphics-protocol/#unicode-placeholders
 
 const std = @import("std");
@@ -12,62 +12,147 @@ const vaxis = @import("vaxis");
 
 /// Placeholder grids are limited by the number of row/column diacritics.
 pub const max_cells: u16 = diacritics.len;
+pub const max_depth = 4;
 
 const placeholder: u21 = 0x10EEEE;
 const chunk_size = 4096;
 
-/// Use the tmux path when running inside tmux, unless FANCY_CAT_TMUX=0.
-pub fn enabled() bool {
-    if (std.posix.getenv("TMUX") == null) return false;
-    const opt = std.posix.getenv("FANCY_CAT_TMUX") orelse return true;
-    return !std.mem.eql(u8, opt, "0");
-}
+/// Escape sequences that wrap one kitty graphics command for `depth` tmux
+/// layers. Each layer adds `ESC P tmux; ... ESC \` and doubles the escapes
+/// inside it. Control data and base64 payloads contain no ESC, so they go
+/// between `prefix` and `suffix` unchanged.
+pub const Passthrough = struct {
+    depth: u8,
+    prefix_buf: [512]u8 = undefined,
+    prefix_len: usize = 0,
+    suffix_buf: [512]u8 = undefined,
+    suffix_len: usize = 0,
 
-// A kitty graphics command `ESC _ G <control> ; <payload> ESC \` wrapped in a
-// tmux passthrough DCS, with the inner escapes doubled.
-fn writeCommand(w: *std.Io.Writer, comptime control: []const u8, args: anytype, payload: []const u8) !void {
-    try w.writeAll("\x1bPtmux;\x1b\x1b_G");
-    try w.print(control, args);
-    try w.writeAll(";");
-    try w.writeAll(payload);
-    try w.writeAll("\x1b\x1b\\\x1b\\");
-}
+    pub fn init(depth: u8) Passthrough {
+        std.debug.assert(depth >= 1 and depth <= max_depth);
+        var self = Passthrough{ .depth = depth };
+        var cur_prefix: []const u8 = "\x1b_G";
+        var cur_suffix: []const u8 = "\x1b\\";
+        var tmp_p: [512]u8 = undefined;
+        var tmp_s: [512]u8 = undefined;
+        for (0..depth) |_| {
+            var n: usize = 0;
+            for ("\x1bPtmux;") |b| {
+                tmp_p[n] = b;
+                n += 1;
+            }
+            n = appendDoubled(&tmp_p, n, cur_prefix);
+            @memcpy(self.prefix_buf[0..n], tmp_p[0..n]);
+            self.prefix_len = n;
+            cur_prefix = self.prefix_buf[0..n];
 
-/// Transmit a base64-encoded RGB image without displaying it.
-pub fn transmit(w: *std.Io.Writer, id: u32, b64: []const u8, width: u16, height: u16) !void {
-    var n: usize = @min(chunk_size, b64.len);
-    const more: u1 = if (n < b64.len) 1 else 0;
-    try writeCommand(w, "a=t,f=24,s={d},v={d},i={d},q=2,m={d}", .{ width, height, id, more }, b64[0..n]);
-    while (n < b64.len) : (n += chunk_size) {
-        const end = @min(n + chunk_size, b64.len);
-        const m: u1 = if (end < b64.len) 1 else 0;
-        try writeCommand(w, "m={d}", .{m}, b64[n..end]);
+            var m = appendDoubled(&tmp_s, 0, cur_suffix);
+            for ("\x1b\\") |b| {
+                tmp_s[m] = b;
+                m += 1;
+            }
+            @memcpy(self.suffix_buf[0..m], tmp_s[0..m]);
+            self.suffix_len = m;
+            cur_suffix = self.suffix_buf[0..m];
+        }
+        return self;
     }
-    try w.flush();
+
+    fn appendDoubled(buf: *[512]u8, start: usize, bytes: []const u8) usize {
+        var n = start;
+        for (bytes) |b| {
+            buf[n] = b;
+            n += 1;
+            if (b == 0x1b) {
+                buf[n] = b;
+                n += 1;
+            }
+        }
+        return n;
+    }
+
+    pub fn prefix(self: *const Passthrough) []const u8 {
+        return self.prefix_buf[0..self.prefix_len];
+    }
+
+    pub fn suffix(self: *const Passthrough) []const u8 {
+        return self.suffix_buf[0..self.suffix_len];
+    }
+
+    // A kitty graphics command `ESC _ G <control> ; <payload> ESC \`.
+    fn command(self: *const Passthrough, w: *std.Io.Writer, comptime control: []const u8, args: anytype, payload: []const u8) !void {
+        try w.writeAll(self.prefix());
+        try w.print(control, args);
+        try w.writeAll(";");
+        try w.writeAll(payload);
+        try w.writeAll(self.suffix());
+    }
+
+    /// Transmit a base64-encoded RGB image without displaying it.
+    pub fn transmit(self: *const Passthrough, w: *std.Io.Writer, id: u32, b64: []const u8, width: u16, height: u16) !void {
+        var n: usize = @min(chunk_size, b64.len);
+        const more: u1 = if (n < b64.len) 1 else 0;
+        try self.command(w, "a=t,f=24,s={d},v={d},i={d},q=2,m={d}", .{ width, height, id, more }, b64[0..n]);
+        while (n < b64.len) : (n += chunk_size) {
+            const end = @min(n + chunk_size, b64.len);
+            const m: u1 = if (end < b64.len) 1 else 0;
+            try self.command(w, "m={d}", .{m}, b64[n..end]);
+        }
+        try w.flush();
+    }
+
+    /// Create (or replace) the virtual placement that placeholder cells refer
+    /// to. Kitty scales the image into `cols` x `rows` cells.
+    pub fn placeVirtual(self: *const Passthrough, w: *std.Io.Writer, id: u32, cols: u16, rows: u16) !void {
+        try self.command(w, "a=p,U=1,i={d},p=1,c={d},r={d},q=2", .{ id, cols, rows }, "");
+        try w.flush();
+    }
+};
+
+/// Number of tmux layers between fancy-cat and kitty; 0 when not in tmux.
+/// FANCY_CAT_TMUX_DEPTH overrides detection (0 disables the tmux path; set it
+/// to 1 when the only tmux runs on the machine you ssh from). Otherwise one
+/// layer for $TMUX, plus one when the tmux client itself runs inside tmux
+/// (its terminal is tmux-* or screen-*).
+pub fn detectDepth(allocator: std.mem.Allocator) u8 {
+    if (std.posix.getenv("FANCY_CAT_TMUX_DEPTH")) |v| {
+        const depth = std.fmt.parseInt(u8, v, 10) catch return 0;
+        return @min(depth, max_depth);
+    }
+    if (std.posix.getenv("TMUX") == null) return 0;
+    return if (clientIsTmux(allocator)) 2 else 1;
 }
 
-/// Create (or replace) the virtual placement that placeholder cells refer to.
-/// Kitty scales the image into `cols` x `rows` cells.
-pub fn placeVirtual(w: *std.Io.Writer, id: u32, cols: u16, rows: u16) !void {
-    try writeCommand(w, "a=p,U=1,i={d},p=1,c={d},r={d},q=2", .{ id, cols, rows }, "");
-    try w.flush();
+fn clientIsTmux(allocator: std.mem.Allocator) bool {
+    var argv = [_][]const u8{ "tmux", "display-message", "-p", "#{client_termname}" };
+    const result = std.process.Child.run(.{ .allocator = allocator, .argv = &argv }) catch return false;
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    // tmux-256color, or screen-256color where tmux falls back for hosts without that terminfo.
+    return std.mem.startsWith(u8, result.stdout, "tmux") or std.mem.startsWith(u8, result.stdout, "screen");
+}
+
+/// Image ids for the placeholder path. The low byte is sent as a 256-colour
+/// foreground (tmux may turn 24-bit colours into the 256-colour palette when
+/// the outer terminal is tmux) and the high byte as a third diacritic.
+pub fn imageId(seq: u32) u32 {
+    const n: u32 = seq % @as(u32, 255 * diacritics.len);
+    return (n / 255) << 24 | (n % 255 + 1);
 }
 
 /// Fill the top-left `cols` x `rows` cells of `win` with placeholders for
-/// image `id`. Graphemes are allocated from `arena`, which must outlive the
-/// next render.
+/// image `id` (from `imageId`). Graphemes are allocated from `arena`, which
+/// must outlive the next render.
 pub fn drawPlaceholders(win: vaxis.Window, arena: std.mem.Allocator, id: u32, cols: u16, rows: u16) !void {
-    const style: vaxis.Cell.Style = .{ .fg = .{ .rgb = .{
-        @truncate(id >> 16),
-        @truncate(id >> 8),
-        @truncate(id),
-    } } };
+    const style: vaxis.Cell.Style = .{ .fg = .{ .index = @truncate(id) } };
+    const msb = diacritics[id >> 24];
     for (0..@min(rows, max_cells)) |r| {
         for (0..@min(cols, max_cells)) |c| {
-            var buf: [12]u8 = undefined;
+            var buf: [16]u8 = undefined;
             var len: usize = try std.unicode.utf8Encode(placeholder, &buf);
             len += try std.unicode.utf8Encode(diacritics[r], buf[len..]);
             len += try std.unicode.utf8Encode(diacritics[c], buf[len..]);
+            len += try std.unicode.utf8Encode(msb, buf[len..]);
             win.writeCell(@intCast(c), @intCast(r), .{
                 .char = .{ .grapheme = try arena.dupe(u8, buf[0..len]), .width = 1 },
                 .style = style,
@@ -109,3 +194,19 @@ const diacritics = [_]u21{
     0xFE24,  0xFE25,  0xFE26,  0x10A0F, 0x10A38, 0x1D185, 0x1D186, 0x1D187, 0x1D188, 0x1D189,
     0x1D1AA, 0x1D1AB, 0x1D1AC, 0x1D1AD, 0x1D242, 0x1D243, 0x1D244,
 };
+
+test "passthrough wraps once per tmux layer" {
+    const one = Passthrough.init(1);
+    try std.testing.expectEqualStrings("\x1bPtmux;\x1b\x1b_G", one.prefix());
+    try std.testing.expectEqualStrings("\x1b\x1b\\\x1b\\", one.suffix());
+    const two = Passthrough.init(2);
+    try std.testing.expectEqualStrings("\x1bPtmux;\x1b\x1bPtmux;\x1b\x1b\x1b\x1b_G", two.prefix());
+    try std.testing.expectEqualStrings("\x1b\x1b\x1b\x1b\\\x1b\x1b\\\x1b\\", two.suffix());
+}
+
+test "image ids fit a 256-colour index and a diacritic" {
+    try std.testing.expectEqual(@as(u32, 1), imageId(0));
+    try std.testing.expectEqual(@as(u32, 255), imageId(254));
+    try std.testing.expectEqual(@as(u32, 1 << 24 | 1), imageId(255));
+    try std.testing.expect(imageId(std.math.maxInt(u32)) >> 24 < diacritics.len);
+}

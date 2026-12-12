@@ -53,8 +53,8 @@ pub const Context = struct {
     current_reload_indicator_state: ReloadIndicatorState,
     reload_indicator_active: bool,
     buf: []u8,
-    /// Images go through tmux passthrough and Unicode placeholders.
-    tmux_graphics: bool,
+    /// Set inside tmux: images go through tmux passthrough and Unicode placeholders.
+    tmux: ?KittyTmux.Passthrough,
     tmux_placement: ?TmuxPlacement,
 
     pub fn init(allocator: std.mem.Allocator, args: [][:0]u8) !Self {
@@ -106,7 +106,10 @@ pub const Context = struct {
             .current_reload_indicator_state = .idle,
             .reload_indicator_active = false,
             .buf = buf,
-            .tmux_graphics = KittyTmux.enabled(),
+            .tmux = switch (KittyTmux.detectDepth(allocator)) {
+                0 => null,
+                else => |depth| KittyTmux.Passthrough.init(depth),
+            },
             .tmux_placement = null,
         };
     }
@@ -295,10 +298,10 @@ pub const Context = struct {
         );
         defer self.allocator.free(encoded_image.base64);
 
-        const image = if (self.tmux_graphics) tmux: {
-            const id = self.vx.next_img_id;
-            self.vx.next_img_id += 1;
-            try KittyTmux.transmit(
+        const image = if (self.tmux) |*pt| tmux: {
+            const id = KittyTmux.imageId(self.vx.next_img_id);
+            self.vx.next_img_id +%= 1;
+            try pt.transmit(
                 self.tty.writer(),
                 id,
                 encoded_image.base64,
@@ -348,7 +351,7 @@ pub const Context = struct {
         }
 
         if (self.current_page) |img| {
-            if (self.tmux_graphics) return self.drawTmuxPage(win, img);
+            if (self.tmux) |*pt| return self.drawTmuxPage(win, pt, img);
             const dims = try img.cellSize(win);
             const x_off = (win.width - dims.cols) / 2;
             var y_off = (win.height - dims.rows) / 2;
@@ -368,7 +371,7 @@ pub const Context = struct {
     /// Pixels per cell; falls back to a typical cell size when the terminal
     /// (or tmux) reports no pixel size.
     fn cellPixels(self: *Self, win: vaxis.Window) !struct { u16, u16 } {
-        if (self.tmux_graphics and (win.screen.width_pix == 0 or win.screen.height_pix == 0)) {
+        if (self.tmux != null and (win.screen.width_pix == 0 or win.screen.height_pix == 0)) {
             return .{ fallback_cell_width, fallback_cell_height };
         }
         return .{
@@ -379,7 +382,7 @@ pub const Context = struct {
 
     // Same layout as the vaxis path: the image keeps its natural cell size
     // (the page was rendered to fit the window) and is centred.
-    fn drawTmuxPage(self: *Self, win: vaxis.Window, img: vaxis.Image) !void {
+    fn drawTmuxPage(self: *Self, win: vaxis.Window, pt: *const KittyTmux.Passthrough, img: vaxis.Image) !void {
         const pix_per_col, const pix_per_row = try self.cellPixels(win);
         const reserved: u16 = if (self.config.status_bar.enabled) 2 else 1;
         const max_rows = @min(win.height -| reserved, KittyTmux.max_cells);
@@ -390,7 +393,7 @@ pub const Context = struct {
 
         const placement = TmuxPlacement{ .id = img.id, .cols = cols, .rows = rows };
         if (self.tmux_placement == null or !std.meta.eql(self.tmux_placement.?, placement)) {
-            try KittyTmux.placeVirtual(self.tty.writer(), img.id, cols, rows);
+            try pt.placeVirtual(self.tty.writer(), img.id, cols, rows);
             self.tmux_placement = placement;
         }
 
