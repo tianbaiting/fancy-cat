@@ -8,7 +8,7 @@ const DocumentHandler = @import("handlers/DocumentHandler.zig");
 const Cache = @import("./Cache.zig");
 const ReloadIndicatorTimer = @import("services/ReloadIndicatorTimer.zig");
 const History = @import("services/History.zig");
-const KittyTmux = @import("utilities/KittyTmux.zig");
+const Graphics = @import("graphics/Graphics.zig").Graphics;
 
 pub const panic = vaxis.panic_handler;
 
@@ -16,6 +16,7 @@ pub const Event = union(enum) {
     key_press: vaxis.Key,
     mouse: vaxis.Mouse,
     winsize: vaxis.Winsize,
+    focus_in,
     file_changed,
     reload_done: usize,
 };
@@ -23,11 +24,6 @@ pub const Event = union(enum) {
 pub const ModeType = enum { view, command };
 pub const Mode = union(ModeType) { view: ViewMode, command: CommandMode };
 pub const ReloadIndicatorState = enum { idle, reload, watching };
-pub const TmuxPlacement = struct { id: u32, cols: u16, rows: u16 };
-
-// Cell size assumed when the terminal reports no pixel size.
-const fallback_cell_width = 10;
-const fallback_cell_height = 20;
 
 pub const Context = struct {
     const Self = @This();
@@ -53,9 +49,7 @@ pub const Context = struct {
     current_reload_indicator_state: ReloadIndicatorState,
     reload_indicator_active: bool,
     buf: []u8,
-    /// Set inside tmux: images go through tmux passthrough and Unicode placeholders.
-    tmux: ?KittyTmux.Passthrough,
-    tmux_placement: ?TmuxPlacement,
+    graphics: Graphics,
 
     pub fn init(allocator: std.mem.Allocator, args: [][:0]u8) !Self {
         const path = args[1];
@@ -106,11 +100,7 @@ pub const Context = struct {
             .current_reload_indicator_state = .idle,
             .reload_indicator_active = false,
             .buf = buf,
-            .tmux = switch (KittyTmux.detectDepth(allocator)) {
-                0 => null,
-                else => |depth| KittyTmux.Passthrough.init(depth),
-            },
-            .tmux_placement = null,
+            .graphics = Graphics.init(allocator),
         };
     }
 
@@ -132,6 +122,7 @@ pub const Context = struct {
         self.cache.deinit();
         self.document_handler.deinit();
         if (self.config.general.progress_bar) self.tty.writer().writeAll("\x1b]9;4;0;0\x07") catch {};
+        self.graphics.setFocusReporting(self.tty.writer(), false) catch {};
         self.vx.deinit(self.allocator, self.tty.writer());
         self.tty.deinit();
         self.config.deinit();
@@ -165,7 +156,9 @@ pub const Context = struct {
         try loop.start();
         defer loop.stop();
         try self.vx.enterAltScreen(self.tty.writer());
-        try self.vx.queryTerminal(self.tty.writer(), 1 * std.time.ns_per_s);
+        try self.vx.queryTerminal(self.graphics.writer(self.tty.writer()), 1 * std.time.ns_per_s);
+        try self.graphics.awaitCapability(&self.vx, self.tty.writer());
+        try self.graphics.setFocusReporting(self.tty.writer(), true);
         try self.vx.setMouseMode(self.tty.writer(), true);
 
         if (self.config.file_monitor.enabled) {
@@ -200,6 +193,7 @@ pub const Context = struct {
 
             try self.draw();
 
+            self.graphics.takeKittyCapability(&self.vx);
             var buffered = self.tty.writer();
             try self.vx.render(buffered);
             try buffered.flush();
@@ -247,6 +241,11 @@ pub const Context = struct {
             .mouse => |mouse| self.mouse = mouse,
             .winsize => |ws| {
                 try self.vx.resize(self.allocator, self.tty.writer(), ws);
+                self.cache.clear();
+                self.reload_page = true;
+            },
+            // tmux drops passthrough while the pane is hidden: send the page again.
+            .focus_in => if (self.graphics == .tmux) {
                 self.cache.clear();
                 self.reload_page = true;
             },
@@ -298,27 +297,12 @@ pub const Context = struct {
         );
         defer self.allocator.free(encoded_image.base64);
 
-        const image = if (self.tmux) |*pt| tmux: {
-            const id = KittyTmux.imageId(self.vx.next_img_id);
-            self.vx.next_img_id +%= 1;
-            try pt.transmit(
-                self.tty.writer(),
-                id,
-                encoded_image.base64,
-                encoded_image.width,
-                encoded_image.height,
-            );
-            break :tmux vaxis.Image{
-                .id = id,
-                .width = encoded_image.width,
-                .height = encoded_image.height,
-            };
-        } else try self.vx.transmitPreEncodedImage(
+        const image = try self.graphics.transmit(
+            &self.vx,
             self.tty.writer(),
             encoded_image.base64,
             encoded_image.width,
             encoded_image.height,
-            .rgb,
         );
 
         if (self.should_check_cache) {
@@ -332,7 +316,7 @@ pub const Context = struct {
     pub fn drawCurrentPage(self: *Self, win: vaxis.Window) !void {
         if (self.reload_page) {
             const winsize = try vaxis.Tty.getWinsize(self.tty.fd);
-            const pix_per_col, const pix_per_row = try self.cellPixels(win);
+            const pix_per_col, const pix_per_row = try self.graphics.cellPixels(win);
             const x_pix = winsize.cols * pix_per_col;
             var y_pix = winsize.rows * pix_per_row;
             if (self.config.status_bar.enabled) {
@@ -351,8 +335,7 @@ pub const Context = struct {
         }
 
         if (self.current_page) |img| {
-            if (self.tmux) |*pt| return self.drawTmuxPage(win, pt, img);
-            const dims = try img.cellSize(win);
+            const dims = try self.graphics.cellSize(win, img);
             const x_off = (win.width - dims.cols) / 2;
             var y_off = (win.height - dims.rows) / 2;
             if (self.config.status_bar.enabled) {
@@ -364,51 +347,8 @@ pub const Context = struct {
                 .width = dims.cols,
                 .height = dims.rows,
             });
-            try img.draw(center, .{ .scale = .contain });
+            try self.graphics.draw(self.tty.writer(), center, self.arena.allocator(), img);
         }
-    }
-
-    /// Pixels per cell; falls back to a typical cell size when the terminal
-    /// (or tmux) reports no pixel size.
-    fn cellPixels(self: *Self, win: vaxis.Window) !struct { u16, u16 } {
-        if (self.tmux != null and (win.screen.width_pix == 0 or win.screen.height_pix == 0)) {
-            return .{ fallback_cell_width, fallback_cell_height };
-        }
-        return .{
-            try std.math.divCeil(u16, win.screen.width_pix, win.screen.width),
-            try std.math.divCeil(u16, win.screen.height_pix, win.screen.height),
-        };
-    }
-
-    // Same layout as the vaxis path: the image keeps its natural cell size
-    // (the page was rendered to fit the window) and is centred.
-    fn drawTmuxPage(self: *Self, win: vaxis.Window, pt: *const KittyTmux.Passthrough, img: vaxis.Image) !void {
-        const pix_per_col, const pix_per_row = try self.cellPixels(win);
-        const reserved: u16 = if (self.config.status_bar.enabled) 2 else 1;
-        const max_rows = @min(win.height -| reserved, KittyTmux.max_cells);
-        const max_cols = @min(win.width, KittyTmux.max_cells);
-        const cols = @min(std.math.divCeil(u16, img.width, pix_per_col) catch 0, max_cols);
-        const rows = @min(std.math.divCeil(u16, img.height, pix_per_row) catch 0, max_rows);
-        if (cols == 0 or rows == 0) return;
-
-        const placement = TmuxPlacement{ .id = img.id, .cols = cols, .rows = rows };
-        if (self.tmux_placement == null or !std.meta.eql(self.tmux_placement.?, placement)) {
-            try pt.placeVirtual(self.tty.writer(), img.id, cols, rows);
-            self.tmux_placement = placement;
-        }
-
-        const x_off = (win.width - cols) / 2;
-        var y_off = (win.height - rows) / 2;
-        if (self.config.status_bar.enabled) {
-            y_off -|= 1; // room for status bar
-        }
-        const center = win.child(.{
-            .x_off = x_off,
-            .y_off = y_off,
-            .width = cols,
-            .height = rows,
-        });
-        try KittyTmux.drawPlaceholders(center, self.arena.allocator(), img.id, cols, rows);
     }
 
     pub fn drawStatusBar(self: *Self, win: vaxis.Window) !void {
