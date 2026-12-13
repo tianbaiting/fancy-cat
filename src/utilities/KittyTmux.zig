@@ -110,26 +110,38 @@ pub const Passthrough = struct {
 };
 
 /// Number of tmux layers between fancy-cat and kitty; 0 when not in tmux.
-/// FANCY_CAT_TMUX_DEPTH overrides detection (0 disables the tmux path; set it
-/// to 1 when the only tmux runs on the machine you ssh from). Otherwise one
-/// layer for $TMUX, plus one when the tmux client itself runs inside tmux
-/// (its terminal is tmux-* or screen-*).
+/// KITTY_TMUX_DEPTH overrides detection (0 disables the tmux path); the
+/// server dotfiles' `kitty-tmux-depth` script uses the same variable and rule.
 pub fn detectDepth(allocator: std.mem.Allocator) u8 {
-    if (std.posix.getenv("FANCY_CAT_TMUX_DEPTH")) |v| {
+    if (std.posix.getenv("KITTY_TMUX_DEPTH")) |v| {
         const depth = std.fmt.parseInt(u8, v, 10) catch return 0;
         return @min(depth, max_depth);
     }
-    if (std.posix.getenv("TMUX") == null) return 0;
-    return if (clientIsTmux(allocator)) 2 else 1;
+    if (std.posix.getenv("TMUX") == null) return depthFrom(false, std.posix.getenv("TERM"), null);
+    const client = clientTermname(allocator);
+    defer if (client) |c| allocator.free(c);
+    return depthFrom(true, null, client);
 }
 
-fn clientIsTmux(allocator: std.mem.Allocator) bool {
+/// Inside tmux: one layer, plus one when the tmux client's terminal is itself
+/// a multiplexer. Outside tmux: one layer when $TERM names a multiplexer, which
+/// happens after ssh from a local tmux pane (ssh carries the local $TERM over).
+pub fn depthFrom(in_tmux: bool, term: ?[]const u8, client_termname: ?[]const u8) u8 {
+    if (in_tmux) return if (isMultiplexer(client_termname)) 2 else 1;
+    return if (isMultiplexer(term)) 1 else 0;
+}
+
+// tmux-256color, or screen-256color where tmux falls back for hosts without that terminfo.
+fn isMultiplexer(term: ?[]const u8) bool {
+    const t = term orelse return false;
+    return std.mem.startsWith(u8, t, "tmux") or std.mem.startsWith(u8, t, "screen");
+}
+
+fn clientTermname(allocator: std.mem.Allocator) ?[]u8 {
     var argv = [_][]const u8{ "tmux", "display-message", "-p", "#{client_termname}" };
-    const result = std.process.Child.run(.{ .allocator = allocator, .argv = &argv }) catch return false;
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-    // tmux-256color, or screen-256color where tmux falls back for hosts without that terminfo.
-    return std.mem.startsWith(u8, result.stdout, "tmux") or std.mem.startsWith(u8, result.stdout, "screen");
+    const result = std.process.Child.run(.{ .allocator = allocator, .argv = &argv }) catch return null;
+    allocator.free(result.stderr);
+    return result.stdout;
 }
 
 /// Image ids for the placeholder path. The low byte is sent as a 256-colour
@@ -202,6 +214,16 @@ test "passthrough wraps once per tmux layer" {
     const two = Passthrough.init(2);
     try std.testing.expectEqualStrings("\x1bPtmux;\x1b\x1bPtmux;\x1b\x1b\x1b\x1b_G", two.prefix());
     try std.testing.expectEqualStrings("\x1b\x1b\x1b\x1b\\\x1b\x1b\\\x1b\\", two.suffix());
+}
+
+test "tmux depth from TMUX, TERM and the client terminal" {
+    try std.testing.expectEqual(@as(u8, 0), depthFrom(false, "xterm-kitty", null));
+    try std.testing.expectEqual(@as(u8, 0), depthFrom(false, null, null));
+    try std.testing.expectEqual(@as(u8, 1), depthFrom(false, "tmux-256color", null));
+    try std.testing.expectEqual(@as(u8, 1), depthFrom(false, "screen-256color", null));
+    try std.testing.expectEqual(@as(u8, 1), depthFrom(true, "tmux-256color", "xterm-kitty\n"));
+    try std.testing.expectEqual(@as(u8, 2), depthFrom(true, "tmux-256color", "tmux-256color\n"));
+    try std.testing.expectEqual(@as(u8, 1), depthFrom(true, null, null));
 }
 
 test "image ids fit a 256-colour index and a diacritic" {
