@@ -20,6 +20,9 @@ const chunk_size = 4096;
 
 const Placement = struct { id: u32, cols: u16, rows: u16 };
 
+// Largest image id that fits the 24-bit colour of a placeholder cell.
+const max_id = 0xFFFFFF;
+
 pub const Graphics = union(enum) {
     direct,
     tmux: struct {
@@ -27,12 +30,19 @@ pub const Graphics = union(enum) {
         /// kitty answered the graphics query (see `takeKittyCapability`).
         capable: bool = false,
         placed: ?Placement = null,
+        /// Image ids belong to the kitty window, which all tmux panes share.
+        /// Each process starts at a random id, so two fancy-cats in different
+        /// panes do not replace each other's pages.
+        next_id: u32,
     },
 
     pub fn init(allocator: std.mem.Allocator) Graphics {
         return switch (detectDepth(allocator)) {
             0 => .direct,
-            else => |depth| .{ .tmux = .{ .passthrough = .init(depth) } },
+            else => |depth| .{ .tmux = .{
+                .passthrough = .init(depth),
+                .next_id = std.crypto.random.intRangeAtMost(u32, 1, max_id),
+            } },
         };
     }
 
@@ -91,8 +101,8 @@ pub const Graphics = union(enum) {
             .tmux => |*t| t,
         };
         if (!t.capable) return error.NoGraphicsCapability;
-        const id = vx.next_img_id;
-        vx.next_img_id += 1;
+        const id = t.next_id;
+        t.next_id = followingId(id);
         // Like vaxis, but with q=2: replies would hand vaxis the capability back.
         const w = self.writer(out);
         var n: usize = @min(chunk_size, b64.len);
@@ -152,6 +162,10 @@ pub const Graphics = union(enum) {
     }
 };
 
+fn followingId(id: u32) u32 {
+    return if (id >= max_id) 1 else id + 1;
+}
+
 /// Number of tmux layers between fancy-cat and kitty; 0 when not in tmux.
 /// KITTY_TMUX_DEPTH overrides detection (0 disables the tmux path); the
 /// server dotfiles' `kitty-tmux-depth` script uses the same variable and rule.
@@ -195,6 +209,11 @@ test "tmux depth from TMUX, TERM and the client terminal" {
     try std.testing.expectEqual(@as(u8, 1), depthFrom(true, "tmux-256color", "xterm-kitty\n"));
     try std.testing.expectEqual(@as(u8, 2), depthFrom(true, "tmux-256color", "tmux-256color\n"));
     try std.testing.expectEqual(@as(u8, 1), depthFrom(true, null, null));
+}
+
+test "image ids stay within the placeholder colour and skip 0" {
+    try std.testing.expectEqual(@as(u32, 2), followingId(1));
+    try std.testing.expectEqual(@as(u32, 1), followingId(max_id));
 }
 
 test {
